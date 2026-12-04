@@ -404,16 +404,16 @@ impl fmt::Debug for AnonymousCatalogPage {
 }
 
 /// Runtime connection settings; URLs may contain private access material.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct RealtimeConfiguration {
     pub connections: Vec<RealtimeConnection>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct RealtimeConnection {
     pub provider: String,
     pub credentials: RealtimeCredentials,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct RealtimeCredentials {
     pub url: String,
 }

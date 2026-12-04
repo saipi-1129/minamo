@@ -111,7 +111,15 @@ public func kickNotificationsPost(
         content: content,
         trigger: nil
     )
-    UNUserNotificationCenter.current().add(request)
+    let center = UNUserNotificationCenter.current()
+    // The delegate must be installed in every process that posts; otherwise a
+    // foreground notification is silently suppressed.
+    center.delegate = notificationDelegate
+    center.add(request) { error in
+        if let error {
+            FileHandle.standardError.write(Data("notification add failed: \(error)\n".utf8))
+        }
+    }
     return 0
 }
 

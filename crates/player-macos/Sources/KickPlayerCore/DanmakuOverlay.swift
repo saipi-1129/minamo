@@ -19,7 +19,9 @@ final class DanmakuOverlayView: NSView {
 
     private static let laneHeight: CGFloat = 26
     private static let maxLanes = 16
-    private static let travelSeconds: CFTimeInterval = 8
+    /// Constant speed for every comment. Using a fixed travel time made long
+    /// comments faster than short ones, so they caught up and overlapped.
+    private static let speed: CGFloat = 150
 
     override var isOpaque: Bool { false }
     override var isFlipped: Bool { true }
@@ -42,7 +44,8 @@ final class DanmakuOverlayView: NSView {
         let width = min(bounds.width, textSize.width + 16)
         let now = CACurrentMediaTime()
         guard let lane = availableLane(now: now) else { return }
-        let speed = (bounds.width + width) / CGFloat(Self.travelSeconds)
+        let speed = Self.speed
+        let duration = CFTimeInterval((bounds.width + width) / speed)
         laneFreeAt[lane] = now + Double((width + 48) / speed)
         let y = min(
             CGFloat(lane) * Self.laneHeight,
@@ -71,14 +74,14 @@ final class DanmakuOverlayView: NSView {
         let animation = CABasicAnimation(keyPath: "position.x")
         animation.fromValue = bounds.width + width / 2
         animation.toValue = endX + width / 2
-        animation.duration = Self.travelSeconds
+        animation.duration = duration
         animation.timingFunction = CAMediaTimingFunction(name: .linear)
         animation.isRemovedOnCompletion = true
         layer.position = CGPoint(x: endX + width / 2, y: y + Self.laneHeight / 2)
         layer.add(animation, forKey: "danmaku-move")
 
         active.append(
-            ActiveComment(layer: layer, expiresAt: CACurrentMediaTime() + Self.travelSeconds + 0.5)
+            ActiveComment(layer: layer, expiresAt: CACurrentMediaTime() + duration + 0.5)
         )
     }
 

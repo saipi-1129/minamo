@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreImage
 import AVKit
 import CoreMedia
 
@@ -536,6 +537,8 @@ public final class PlayerSurface: NSView {
     private var muteButton: NSButton?
     private var fullScreenButton: NSButton?
     private var videoOnlyFullscreenButton: NSButton?
+    private var copyFrameButton: NSButton?
+    private var transientMessageTimer: Timer?
     private var upscalingButton: NSButton?
     private var volumeSlider: PlayerOverlaySlider?
     private var volumeValueLabel: NSTextField?
@@ -547,6 +550,13 @@ public final class PlayerSurface: NSView {
     private var dvrSlider: PlayerOverlaySlider?
     private var dvrPositionLabel: NSTextField?
     private var transportLabel: NSTextField?
+    private var signalOverlay: NSView?
+    private var signalTitleLabel: NSTextField?
+    private var signalDetailLabel: NSTextField?
+    private var signalTimer: Timer?
+    private var signalWaitingSince: Date?
+    private var loadingBadge: NSView?
+    private var loadingLabel: NSTextField?
     private var liveBadgeBackground: NSView?
     private var trackingArea: NSTrackingArea?
     private var hideControlsTimer: Timer?
@@ -701,12 +711,21 @@ public final class PlayerSurface: NSView {
         if window == nil {
             hideControlsTimer?.invalidate()
             hideControlsTimer = nil
+            signalTimer?.invalidate()
+            signalTimer = nil
             pointerInteractionIsActive = false
             controlsAreVisible = false
             controlsBackground?.isHidden = true
         } else {
             window?.acceptsMouseMovedEvents = true
             updateTrackingAreas()
+            if signalTimer == nil {
+                signalTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.updateSignalOverlay()
+                    }
+                }
+            }
         }
         refreshControlState()
     }
@@ -855,6 +874,7 @@ public final class PlayerSurface: NSView {
     }
 
     fileprivate func refreshControlState() {
+        updateSignalOverlay()
         guard let player, let item = player.currentItem else {
             currentItemHasDVRRange = false
             playPauseButton?.isEnabled = false
@@ -1012,6 +1032,10 @@ public final class PlayerSurface: NSView {
         muteButton?.setAccessibilityLabel(loc("ミュート", "Mute"))
         muteButton?.setAccessibilityHelp(loc("動画音声のミュートを切り替え", "Toggle video mute"))
         muteButton?.toolTip = loc("ミュート", "Mute")
+        loadingLabel?.stringValue = loc("読み込み中…", "Loading…")
+        copyFrameButton?.setAccessibilityLabel(loc("フレームをコピー", "Copy frame"))
+        copyFrameButton?.setAccessibilityHelp(loc("現在の映像フレームをクリップボードにコピーします", "Copy the current video frame to the clipboard"))
+        copyFrameButton?.toolTip = loc("フレームをコピー", "Copy frame")
         videoOnlyFullscreenButton?.setAccessibilityLabel(loc("映像のみ全画面", "Video only fullscreen"))
         videoOnlyFullscreenButton?.setAccessibilityHelp(loc("チャットとサイドバーを隠して映像だけを表示します", "Hide chat and the sidebar to show only the video"))
         videoOnlyFullscreenButton?.toolTip = loc("映像のみ全画面", "Video only fullscreen")
@@ -1338,9 +1362,33 @@ public final class PlayerSurface: NSView {
         upscaling.onInteractionEnded = { [weak self] in self?.endPointerInteraction() }
         upscalingButton = upscaling
 
+        let copyFrame = PlayerOverlayButton(
+            title: "",
+            target: self,
+            action: #selector(copyCurrentFrame(_:))
+        )
+        copyFrame.bezelStyle = .rounded
+        copyFrame.imagePosition = .imageOnly
+        if let image = NSImage(
+            systemSymbolName: "camera",
+            accessibilityDescription: "フレームをコピー"
+        ) {
+            copyFrame.image = image
+        } else {
+            copyFrame.title = "コピー"
+        }
+        copyFrame.setAccessibilityLabel("フレームをコピー")
+        copyFrame.setAccessibilityHelp("現在の映像フレームをクリップボードにコピーします")
+        copyFrame.toolTip = "フレームをコピー"
+        copyFrame.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        copyFrame.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        copyFrame.onInteractionBegan = { [weak self] in self?.beginPointerInteraction() }
+        copyFrame.onInteractionEnded = { [weak self] in self?.endPointerInteraction() }
+        copyFrameButton = copyFrame
+
         let stack = NSStackView(views: [
             playPause, mute, volume, volumeValue, quality, lowLatency, liveEdge,
-            subtitle, pictureInPicture, upscaling, videoOnly,
+            subtitle, pictureInPicture, upscaling, videoOnly, copyFrame,
         ])
         stack.orientation = .horizontal
         stack.alignment = .centerY
@@ -1435,9 +1483,194 @@ public final class PlayerSurface: NSView {
         liveBackground.isHidden = true
         liveBadgeBackground = liveBackground
 
+        let badge = NSView()
+        badge.wantsLayer = true
+        badge.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.65).cgColor
+        badge.layer?.cornerRadius = 6
+        badge.isHidden = true
+        badge.translatesAutoresizingMaskIntoConstraints = false
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.startAnimation(nil)
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        let loadingText = NSTextField(labelWithString: loc("読み込み中…", "Loading…"))
+        loadingText.font = .systemFont(ofSize: 11)
+        loadingText.textColor = .white
+        loadingText.isSelectable = false
+        loadingText.translatesAutoresizingMaskIntoConstraints = false
+
+        badge.addSubview(spinner)
+        badge.addSubview(loadingText)
+        addSubview(badge)
+        NSLayoutConstraint.activate([
+            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            badge.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            spinner.leadingAnchor.constraint(equalTo: badge.leadingAnchor, constant: 8),
+            spinner.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 12),
+            spinner.heightAnchor.constraint(equalToConstant: 12),
+            loadingText.leadingAnchor.constraint(equalTo: spinner.trailingAnchor, constant: 6),
+            loadingText.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -10),
+            loadingText.topAnchor.constraint(equalTo: badge.topAnchor, constant: 5),
+            loadingText.bottomAnchor.constraint(equalTo: badge.bottomAnchor, constant: -5),
+        ])
+        loadingBadge = badge
+        loadingLabel = loadingText
+
+        let signal = NSView()
+        signal.wantsLayer = true
+        signal.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
+        signal.layer?.cornerRadius = 10
+        signal.isHidden = true
+        signal.translatesAutoresizingMaskIntoConstraints = false
+
+        let signalTitle = NSTextField(labelWithString: "")
+        signalTitle.font = .systemFont(ofSize: 14, weight: .semibold)
+        signalTitle.textColor = .white
+        signalTitle.alignment = .center
+        signalTitle.isSelectable = false
+        signalTitle.translatesAutoresizingMaskIntoConstraints = false
+
+        let signalDetail = NSTextField(labelWithString: "")
+        signalDetail.font = .systemFont(ofSize: 11)
+        signalDetail.textColor = NSColor(white: 0.82, alpha: 1)
+        signalDetail.alignment = .center
+        signalDetail.isSelectable = false
+        signalDetail.maximumNumberOfLines = 0
+        signalDetail.lineBreakMode = .byWordWrapping
+        signalDetail.translatesAutoresizingMaskIntoConstraints = false
+
+        signal.addSubview(signalTitle)
+        signal.addSubview(signalDetail)
+        addSubview(signal)
+        NSLayoutConstraint.activate([
+            signal.centerXAnchor.constraint(equalTo: centerXAnchor),
+            signal.centerYAnchor.constraint(equalTo: centerYAnchor),
+            signal.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
+            signal.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24),
+            signal.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -24),
+            signalTitle.leadingAnchor.constraint(equalTo: signal.leadingAnchor, constant: 16),
+            signalTitle.trailingAnchor.constraint(equalTo: signal.trailingAnchor, constant: -16),
+            signalTitle.topAnchor.constraint(equalTo: signal.topAnchor, constant: 14),
+            signalDetail.leadingAnchor.constraint(equalTo: signal.leadingAnchor, constant: 16),
+            signalDetail.trailingAnchor.constraint(equalTo: signal.trailingAnchor, constant: -16),
+            signalDetail.topAnchor.constraint(equalTo: signalTitle.bottomAnchor, constant: 6),
+            signalDetail.bottomAnchor.constraint(equalTo: signal.bottomAnchor, constant: -14),
+        ])
+        signalOverlay = signal
+        signalTitleLabel = signalTitle
+        signalDetailLabel = signalDetail
+
         updateResponsiveLayout(force: true)
         updateLowLatencyControl()
         refreshControlState()
+        updateSignalOverlay()
+    }
+
+    /// Shows why the video area is black, separating local network problems
+    /// from issues on Kick's side.
+    private func updateSignalOverlay() {
+        updateLoadingBadge()
+        guard let player, let item = player.currentItem else {
+            signalOverlay?.isHidden = true
+            return
+        }
+        let nsError = item.error as NSError?
+        if item.status == .failed || nsError != nil {
+            let log = item.errorLog()?.events.last
+            let (reason, detail) = signalDiagnosis(error: nsError, log: log)
+            showSignal(title: loc("映像が届いていません", "Video is not arriving"), detail: "\(reason)\n\(detail)")
+            return
+        }
+        if item.status == .readyToPlay {
+            if item.presentationSize == .zero, item.tracks.contains(where: { $0.assetTrack?.mediaType == .audio }) {
+                showSignal(
+                    title: loc("この配信には映像がありません", "This stream has no video"),
+                    detail: loc("音声のみの配信か、配信側が映像を止めています。", "The stream is audio-only or the broadcaster stopped the video.")
+                )
+                return
+            }
+            let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                || item.isPlaybackBufferEmpty
+            if waiting, (layer as? AVPlayerLayer)?.isReadyForDisplay != true {
+                let since = signalWaitingSince ?? Date()
+                signalWaitingSince = since
+                if Date().timeIntervalSince(since) > 2 {
+                    showSignal(
+                        title: loc("映像データを待っています", "Waiting for video data"),
+                        detail: loc("ネットワークが不安定か、配信側の送出が止まっている可能性があります。", "The network may be unstable, or the broadcaster may have stopped sending.")
+                    )
+                    return
+                }
+            } else {
+                signalWaitingSince = nil
+            }
+        }
+        signalOverlay?.isHidden = true
+    }
+
+    /// Small top-left pill shown until the first video frame is on screen.
+    private func updateLoadingBadge() {
+        guard let player, let item = player.currentItem else {
+            loadingBadge?.isHidden = true
+            return
+        }
+        let playing = player.timeControlStatus == .playing
+        let loading = !playing && item.status != .failed
+        loadingBadge?.isHidden = !loading
+    }
+
+    private func showSignal(title: String, detail: String) {
+        signalTitleLabel?.stringValue = title
+        signalDetailLabel?.stringValue = detail
+        signalTitleLabel?.setAccessibilityLabel(title)
+        signalDetailLabel?.setAccessibilityLabel(detail)
+        signalOverlay?.isHidden = false
+    }
+
+    private func signalDiagnosis(
+        error: NSError?,
+        log: AVPlayerItemErrorLogEvent?
+    ) -> (String, String) {
+        var parts: [String] = []
+        if let log {
+            if log.errorStatusCode > 0 {
+                parts.append("HTTP \(log.errorStatusCode)")
+            }
+            if let comment = log.errorComment, !comment.isEmpty {
+                parts.append(comment)
+            }
+        }
+        if let error {
+            if error.domain == NSURLErrorDomain {
+                parts.append(loc("ネットワークエラー（\(error.code)）", "Network error (\(error.code))"))
+            } else {
+                parts.append("\(error.domain) \(error.code)")
+            }
+        }
+        let detail = parts.isEmpty
+            ? loc("詳細情報はありません", "No details available")
+            : parts.joined(separator: " · ")
+        if let error, error.domain == NSURLErrorDomain {
+            return (
+                loc("このMacのネットワークが不安定か、接続が切れています。", "This Mac's network is unstable or disconnected."),
+                detail
+            )
+        }
+        if let status = log?.errorStatusCode, status >= 400 {
+            return (
+                loc("配信サーバーが映像を返していません（配信側の可能性）。", "The streaming server is not returning video (likely the broadcaster side)."),
+                detail
+            )
+        }
+        return (
+            loc("配信側またはネットワークの問題です。", "The broadcaster or the network is the problem."),
+            detail
+        )
     }
 
     private func revealControls() {
@@ -1481,6 +1714,45 @@ public final class PlayerSurface: NSView {
     @objc private func toggleVideoOnlyFullscreen(_ sender: NSButton) {
         revealControls()
         videoOnlyFullscreenRequested = true
+    }
+
+    @objc private func copyCurrentFrame(_ sender: NSButton) {
+        revealControls()
+        guard let player, let item = player.currentItem else { return }
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ]
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: attributes)
+        item.add(output)
+        defer { item.remove(output) }
+        let time = player.currentTime()
+        guard let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else {
+            showTransientMessage(loc("フレームを取得できません", "Could not capture the frame"))
+            return
+        }
+        let ciImage = CIImage(cvPixelBuffer: buffer)
+        let representation = NSCIImageRep(ciImage: ciImage)
+        let image = NSImage(size: representation.size)
+        image.addRepresentation(representation)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if pasteboard.writeObjects([image]) {
+            showTransientMessage(loc("フレームをコピーしました", "Frame copied"))
+        } else {
+            showTransientMessage(loc("コピーに失敗しました", "Copy failed"))
+        }
+    }
+
+    private func showTransientMessage(_ message: String) {
+        transportLabel?.stringValue = message
+        transportLabel?.setAccessibilityLabel(message)
+        transientMessageTimer?.invalidate()
+        transientMessageTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.transientMessageTimer = nil
+                self?.refreshControlState()
+            }
+        }
     }
 
     @objc private func toggleUpscaling(_ sender: NSButton) {
@@ -2536,6 +2808,21 @@ public final class PlayerSession {
                 self.publishSnapshot()
             }
         }
+    }
+
+    /// Attaches the DVR playlist after the channel lookup's extra request.
+    public func setDvrURL(_ urlString: String) {
+        guard !isShutdown, dvrURL == nil, let url = validatedOptionalURL(urlString) else { return }
+        dvrURL = url
+        let item = AVPlayerItem(url: url)
+        dvrItem = item
+        dvrItemState = .loading
+        observeDVRItemIfNeeded(item)
+        selectedQualityCap.apply(to: item)
+        dvrLoaderPlayer.replaceCurrentItem(with: item)
+        dvrLoaderPlayer.isMuted = true
+        dvrLoaderPlayer.volume = 0
+        dvrLoaderPlayer.pause()
     }
 
     public func pause() {

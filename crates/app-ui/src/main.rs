@@ -364,6 +364,10 @@ fn tr(ja: &'static str) -> &'static str {
         "メッセージを送信する" => "Send a message",
         "アップデート" => "Updates",
         "アップスケール" => "Upscaling",
+        "同じコメントを繰り返さない" => "Hide repeated comments",
+        "20秒以内に同じ文言が流れた場合は表示しません。" => {
+            "Skips a comment when the same text has scrolled within the last 20 seconds."
+        }
         "低遅延リレー（実験的）" => "Low-latency relay (experimental)",
         "映像をローカル中継してプレイリストの更新を早めます。既定でオンです。" => {
             "Relays the playlist locally so it refreshes sooner. On by default."
@@ -913,6 +917,7 @@ struct KickShell {
     feed_forward: bool,
     catalog_generation: u64,
     channel_generation: u64,
+    channel_worker_retried: bool,
     chat_generation: u64,
     chat_history_generation: u64,
     auth_generation: u64,
@@ -945,6 +950,9 @@ struct KickShell {
     settings_open: bool,
     settings_tab: SettingsTab,
     followed_limit: usize,
+    sidebar_hover: Option<StreamSummary>,
+    sidebar_hover_position: Option<gpui::Point<gpui::Pixels>>,
+    notifier_install_checked: bool,
     raid_display_seconds: u64,
     upscale_enabled: bool,
     relay_enabled: bool,
@@ -962,6 +970,8 @@ struct KickShell {
     danmaku_enabled: bool,
     danmaku_font_size: f32,
     danmaku_opacity: f32,
+    danmaku_dedup: bool,
+    recent_danmaku: VecDeque<(String, Instant)>,
     default_quality: PlayerQualityCap,
     last_danmaku_at: Option<Instant>,
     debug_stats: Arc<Mutex<DebugStats>>,
@@ -1573,6 +1583,11 @@ fn load_danmaku_font_size() -> f32 {
         .unwrap_or(18.0)
 }
 
+fn load_danmaku_dedup() -> bool {
+    // On by default; `danmaku_dedup=0` opts out.
+    settings_value("danmaku_dedup").as_deref() != Some("0")
+}
+
 fn load_danmaku_opacity() -> f32 {
     settings_value("danmaku_opacity")
         .and_then(|value| value.parse::<f32>().ok())
@@ -1648,6 +1663,11 @@ fn load_followed_limit() -> usize {
 
 /// Returns free pages from the malloc zones after a view switch. The allocator
 /// otherwise keeps them dirty, which inflates the physical footprint.
+/// Set by real mouse movement and cleared whenever the app becomes active.
+/// macOS re-delivers hover to whatever row is under a stationary pointer when
+/// the window is focused, which otherwise pops the detail card on activation.
+static HOVER_ARMED: AtomicBool = AtomicBool::new(false);
+
 fn relieve_malloc_pressure() {
     #[cfg(target_os = "macos")]
     {
@@ -1708,6 +1728,7 @@ fn save_settings(
     danmaku_enabled: bool,
     danmaku_font_size: f32,
     danmaku_opacity: f32,
+    danmaku_dedup: bool,
     default_quality: PlayerQualityCap,
     upscale_enabled: bool,
     relay_enabled: bool,
@@ -1723,7 +1744,7 @@ fn save_settings(
     let _ = fs::write(
         path,
         format!(
-            "chat_delay={}\ndebug={}\nlanguage={}\nnotify={}\ndanmaku={}\ndanmaku_size={}\ndanmaku_opacity={}\nquality={}\nupscale={}\nrelay={}\nfollowed_limit={}\nraid_display_seconds={}\n",
+            "chat_delay={}\ndebug={}\nlanguage={}\nnotify={}\ndanmaku={}\ndanmaku_size={}\ndanmaku_opacity={}\ndanmaku_dedup={}\nquality={}\nupscale={}\nrelay={}\nfollowed_limit={}\nraid_display_seconds={}\n",
             chat_delay_seconds.min(CHAT_DELAY_MAX_SECONDS),
             u8::from(debug_mode),
             match language {
@@ -1738,6 +1759,7 @@ fn save_settings(
             u8::from(danmaku_enabled),
             danmaku_font_size,
             danmaku_opacity,
+            u8::from(danmaku_dedup),
             default_quality.raw_value(),
             u8::from(upscale_enabled),
             u8::from(relay_enabled),
@@ -1788,6 +1810,26 @@ fn session_auth_failure_message(error: &SessionAuthError) -> String {
 }
 
 /// Strips emote tokens so the scrolling comment shows readable text only.
+/// Window in which an identical scrolling comment is suppressed.
+const DANMAKU_DEDUP_WINDOW: Duration = Duration::from_secs(20);
+const DANMAKU_DEDUP_HISTORY: usize = 24;
+
+/// Drops expired history entries and reports whether `text` scrolled recently.
+fn danmaku_is_repeat(recent: &mut VecDeque<(String, Instant)>, text: &str, now: Instant) -> bool {
+    recent.retain(|(_, at)| now.duration_since(*at) < DANMAKU_DEDUP_WINDOW);
+    recent
+        .iter()
+        .any(|(recent, _)| recent.eq_ignore_ascii_case(text))
+}
+
+/// Records a pushed comment, keeping the history bounded.
+fn remember_danmaku(recent: &mut VecDeque<(String, Instant)>, text: String, now: Instant) {
+    while recent.len() >= DANMAKU_DEDUP_HISTORY {
+        recent.pop_front();
+    }
+    recent.push_back((text, now));
+}
+
 fn danmaku_text(text: &str) -> String {
     parse_chat_segments(text)
         .into_iter()
@@ -1886,6 +1928,12 @@ impl PlayerHost {
     fn set_relay_enabled(&mut self, enabled: bool) {
         self.relay_enabled = enabled;
         self.relay_suppressed = false;
+    }
+
+    fn set_dvr_url(&mut self, url: String) {
+        if let Some(player) = self.player.as_ref() {
+            let _ = player.set_dvr_url(&url);
+        }
     }
 
     fn set_upscaling(&mut self, enabled: bool) {
@@ -2005,10 +2053,10 @@ impl PlayerHost {
                     player.play_hls_pair(&live_url, dvr_proxy.as_deref().unwrap_or_default(), true);
                 match result {
                     Ok(()) => {
-                        if !self.viewer_visible {
-                            let _ = player.pause();
-                            self.resume_on_return = true;
-                        }
+                        // The render loop pauses through `suspend_view` when
+                        // the feed or settings replace the viewer. Pausing here
+                        // on a stale visibility flag left rapid channel
+                        // switches stuck paused.
                         let _ =
                             player.set_danmaku_config(self.danmaku_font_size, self.danmaku_opacity);
                         self.player = Some(player);
@@ -2040,10 +2088,6 @@ impl PlayerHost {
                     let _ = player.set_vod_mode(true);
                     let _ = player.set_quality(self.quality_cap);
                     let _ = player.set_upscaling(self.upscale_enabled);
-                    if !self.viewer_visible {
-                        let _ = player.pause();
-                        self.resume_on_return = true;
-                    }
                     let _ = player.set_danmaku_config(self.danmaku_font_size, self.danmaku_opacity);
                     self.player = Some(player);
                     self.status = tr("AVPlayerでライブ映像を読み込み中…").to_owned();
@@ -2390,6 +2434,9 @@ impl Drop for KickShell {
 
 impl KickShell {
     fn new(cx: &mut Context<Self>) -> Self {
+        // Installs the UNUserNotificationCenter delegate in this process. It
+        // only prompts when the permission has not been decided yet.
+        let _ = kick_player_macos::request_notification_authorization();
         let streams = Vec::new();
         let chat_messages: Arc<[ChatMessage]> = Arc::from(Vec::new());
         let (navigation_width, chat_width) = load_panel_widths();
@@ -2469,6 +2516,7 @@ impl KickShell {
             feed_forward: false,
             catalog_generation: 1,
             channel_generation: 0,
+            channel_worker_retried: false,
             chat_generation: 0,
             chat_history_generation: 0,
             auth_generation: 0,
@@ -2503,6 +2551,9 @@ impl KickShell {
             settings_open: false,
             settings_tab: SettingsTab::General,
             followed_limit: load_followed_limit(),
+            sidebar_hover: None,
+            sidebar_hover_position: None,
+            notifier_install_checked: false,
             raid_display_seconds: load_raid_display_seconds(),
             upscale_enabled: load_upscale(),
             relay_enabled: load_relay(),
@@ -2518,6 +2569,8 @@ impl KickShell {
             notification_notice: None,
             toast: None,
             danmaku_enabled: load_danmaku_enabled(),
+            danmaku_dedup: load_danmaku_dedup(),
+            recent_danmaku: VecDeque::new(),
             danmaku_font_size: load_danmaku_font_size(),
             danmaku_opacity: load_danmaku_opacity(),
             default_quality,
@@ -3617,6 +3670,7 @@ impl KickShell {
 
         self.clear_transient_image_caches(cx);
         relieve_malloc_pressure();
+        self.channel_worker_retried = false;
         self.selected_channel_slug = channel_slug.to_owned();
         self.selected_channel_id = None;
         self.selected_channel_details = SelectedChannelDetails::default();
@@ -4066,16 +4120,64 @@ impl KickShell {
                 self.start_emote_lookup(&channel_slug, generation, cx);
                 if !is_live {
                     self.chat_realtime_state = ChatRealtimeState::Offline;
-                } else if let Some(chatroom_id) = chatroom_id {
-                    self.start_chat_session(chatroom_id, generation, cx);
                 } else {
                     self.chat_realtime_state = ChatRealtimeState::Unavailable;
                 }
+                // Queue the history request before the chat socket. Starting
+                // the socket blocks the shared worker while it connects, which
+                // delayed the comment list by a second or more.
                 if let Some(channel_id) = channel_id {
                     self.start_history_lookup(channel_id, generation, cx);
                 } else {
                     self.reset_chat_history(ChatHistoryState::Failed(LiveError::MissingChannelId));
                 }
+                if is_live
+                    && let Some(chatroom_id) = chatroom_id
+                {
+                    self.start_chat_session(chatroom_id, generation, cx);
+                }
+                // Follower goal and DVR URL arrive separately so the basic
+                // lookup, playback, and chat are not held up by them.
+                let extras_slug = channel_slug.clone();
+                if !extras_slug.is_empty()
+                    && let Some(worker) = self.live_worker.as_mut()
+                {
+                    let receiver = worker.request_channel_extras(extras_slug);
+                    cx.spawn(async move |this, cx| {
+                        let result = receiver.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if generation != this.channel_generation {
+                                return;
+                            }
+                            if let Ok(Ok((goal, dvr))) = result {
+                                if let Some(goal) = goal {
+                                    this.selected_channel_details.follower_goal = Some(goal);
+                                }
+                                if let Some(dvr) = dvr {
+                                    this.player_host.borrow_mut().set_dvr_url(dvr);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            Err(LiveError::WorkerUnavailable) if !self.channel_worker_retried => {
+                self.channel_worker_retried = true;
+                let slug = self.selected_channel_slug.clone();
+                if !slug.is_empty() && self.restart_live_worker() {
+                    self.start_channel_lookup(&slug, cx);
+                    return;
+                }
+                self.channel_state = ChannelLookupState::Failed(LiveError::WorkerUnavailable);
+                self.selected_channel_id = None;
+                self.selected_channel_details = SelectedChannelDetails::default();
+                self.chat_realtime_state = ChatRealtimeState::Unavailable;
+                self.player_host
+                    .borrow_mut()
+                    .set_channel_failure();
+                self.reset_chat_history(ChatHistoryState::Failed(LiveError::WorkerUnavailable));
             }
             Err(error) => {
                 self.channel_state = ChannelLookupState::Failed(error);
@@ -4444,14 +4546,28 @@ impl KickShell {
                 .last_danmaku_at
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(180));
             if ready {
-                let text = incoming.iter().rev().find_map(|message| {
+                let dedup = self.danmaku_dedup;
+                let mut chosen: Option<String> = None;
+                for message in incoming.iter().rev() {
                     let text = danmaku_text(&message.text);
-                    (!text.is_empty() && text.chars().count() <= 80).then_some(text)
-                });
-                if let Some(text) = text {
+                    if text.is_empty() || text.chars().count() > 80 {
+                        continue;
+                    }
+                    if dedup
+                        && danmaku_is_repeat(&mut self.recent_danmaku, &text, now)
+                    {
+                        continue;
+                    }
+                    chosen = Some(text);
+                    break;
+                }
+                if let Some(text) = chosen {
                     if let Some(player) = self.player_host.borrow().player.as_ref() {
                         let _ = player.push_danmaku(&text);
                         self.last_danmaku_at = Some(now);
+                        if dedup {
+                            remember_danmaku(&mut self.recent_danmaku, text, now);
+                        }
                     }
                 }
             }
@@ -4552,6 +4668,7 @@ impl KickShell {
             self.danmaku_enabled,
             self.danmaku_font_size,
             self.danmaku_opacity,
+            self.danmaku_dedup,
             self.default_quality,
             self.upscale_enabled,
             self.relay_enabled,
@@ -4793,6 +4910,15 @@ impl KickShell {
         cx.notify();
     }
 
+    fn set_danmaku_dedup(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.danmaku_dedup = enabled;
+        if !enabled {
+            self.recent_danmaku.clear();
+        }
+        self.save_current_settings();
+        cx.notify();
+    }
+
     fn set_danmaku(&mut self, enabled: bool, font_size: f32, opacity: f32, cx: &mut Context<Self>) {
         self.danmaku_enabled = enabled;
         self.danmaku_font_size = font_size.clamp(12.0, 36.0);
@@ -4826,6 +4952,11 @@ impl KickShell {
         if enabling && self.notification_permission == 0 {
             let _ = kick_player_macos::request_notification_authorization();
             self.refresh_notification_permission(cx);
+        }
+        if enabling && !background_notifier_installed() {
+            // Closed-app notifications need the LaunchAgent; install it as
+            // soon as the first channel notification is enabled.
+            self.install_background_notifier(cx);
         }
         self.save_current_settings();
         self.start_notifications(cx);
@@ -6007,6 +6138,11 @@ enum WorkerCommand {
         cancel: Arc<AtomicBool>,
         reply: oneshot::Sender<Result<ChannelLookupResult, LiveError>>,
     },
+    ChannelExtras {
+        slug: String,
+        cancel: Arc<AtomicBool>,
+        reply: oneshot::Sender<Result<(Option<kick_live::FollowerGoal>, Option<String>), LiveError>>,
+    },
     ChannelStats {
         slug: String,
         cancel: Arc<AtomicBool>,
@@ -6197,6 +6333,20 @@ impl LiveWorker {
         let (reply, receiver) = oneshot::channel();
         self.channel_cancel = Some(cancel.clone());
         let _ = self.commands.send(WorkerCommand::Channel {
+            slug,
+            cancel,
+            reply,
+        });
+        receiver
+    }
+
+    fn request_channel_extras(
+        &mut self,
+        slug: String,
+    ) -> oneshot::Receiver<Result<(Option<kick_live::FollowerGoal>, Option<String>), LiveError>> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (reply, receiver) = oneshot::channel();
+        let _ = self.commands.send(WorkerCommand::ChannelExtras {
             slug,
             cancel,
             reply,
@@ -6478,16 +6628,23 @@ fn live_worker_loop(
     let mut pending_chat_state_event = None;
 
     loop {
-        flush_pending_chat_state_event(&chat_events, &mut pending_chat_state_event);
-        poll_chat_session(
-            &runtime,
-            &mut chat_session,
-            chat_generation,
-            &mut last_chat_status,
-            &chat_events,
-            &mut pending_chat_state_event,
-            &dropped_chat_messages,
-        );
+        let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flush_pending_chat_state_event(&chat_events, &mut pending_chat_state_event);
+            poll_chat_session(
+                &runtime,
+                &mut chat_session,
+                chat_generation,
+                &mut last_chat_status,
+                &chat_events,
+                &mut pending_chat_state_event,
+                &dropped_chat_messages,
+            );
+        }));
+        if poll_result.is_err() {
+            eprintln!("live worker: recovered from a chat poll panic");
+            chat_session = None;
+            last_chat_status = None;
+        }
         let command = if chat_session.is_some() || pending_chat_state_event.is_some() {
             match receiver.recv_timeout(Duration::from_millis(25)) {
                 Ok(command) => command,
@@ -6500,7 +6657,7 @@ fn live_worker_loop(
                 Err(_) => break,
             }
         };
-        let should_shutdown = match command {
+        let should_shutdown = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match command {
             WorkerCommand::Catalog { cancel, reply } => {
                 let result = match (&runtime, &client) {
                     (Some(runtime), Some(Ok(client))) => runtime.block_on(async {
@@ -6528,20 +6685,45 @@ fn live_worker_loop(
                         let snapshot =
                             cancellable_request(client.anonymous_channel(&slug), cancel.clone())
                                 .await?;
-                        let mut result = channel_lookup_result(snapshot);
-                        result.follower_goal =
-                            client.anonymous_channel_goals(&slug).await.ok().flatten();
-                        if result.is_live
-                            && let Ok(Some(video_id)) =
-                                client.anonymous_channel_livestream_id(&slug).await
-                        {
-                            result.dvr_url = client
-                                .anonymous_playback_dvr(&slug, &video_id)
+                        // Goals and the DVR URL are fetched by ChannelExtras so
+                        // playback and chat can start without waiting for them.
+                        Ok(channel_lookup_result(snapshot))
+                    }),
+                    (None, _) => Err(LiveError::RuntimeUnavailable),
+                    (_, Some(Err(error))) => Err(LiveError::Api(*error)),
+                    _ => Err(LiveError::RuntimeUnavailable),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            WorkerCommand::ChannelExtras {
+                slug,
+                cancel,
+                reply,
+            } => {
+                let result = match (&runtime, &client) {
+                    (Some(runtime), Some(Ok(client))) => runtime.block_on(async {
+                        let goal =
+                            cancellable_request(client.anonymous_channel_goals(&slug), cancel.clone())
                                 .await
                                 .ok()
                                 .flatten();
+                        let mut dvr = None;
+                        if let Ok(Some(video_id)) = cancellable_request(
+                            client.anonymous_channel_livestream_id(&slug),
+                            cancel.clone(),
+                        )
+                        .await
+                        {
+                            dvr = cancellable_request(
+                                client.anonymous_playback_dvr(&slug, &video_id),
+                                cancel.clone(),
+                            )
+                            .await
+                            .ok()
+                            .flatten();
                         }
-                        Ok(result)
+                        Ok((goal, dvr))
                     }),
                     (None, _) => Err(LiveError::RuntimeUnavailable),
                     (_, Some(Err(error))) => Err(LiveError::Api(*error)),
@@ -6903,6 +7085,12 @@ fn live_worker_loop(
                 false
             }
             WorkerCommand::Shutdown => true,
+        })) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("live worker: recovered from a command panic");
+                false
+            }
         };
         if should_shutdown {
             break;
@@ -6970,7 +7158,10 @@ fn poll_chat_session(
     }
     if session_ended {
         if let Some(mut ended_session) = session.take() {
-            runtime.block_on(ended_session.stop());
+            let _ = runtime.block_on(tokio::time::timeout(
+                Duration::from_secs(3),
+                ended_session.stop(),
+            ));
         }
     }
 }
@@ -6982,7 +7173,12 @@ fn stop_chat_session(
     if let Some(mut session) = session.take() {
         session.cancel();
         if let Some(runtime) = runtime.as_ref() {
-            runtime.block_on(session.stop());
+            // A stuck websocket close must not block the whole worker and
+            // leave later channel lookups unanswered.
+            let _ = runtime.block_on(tokio::time::timeout(
+                Duration::from_secs(3),
+                session.stop(),
+            ));
         }
     }
 }
@@ -7118,11 +7314,26 @@ impl Render for KickShell {
         if !self.stats_refresh_started {
             self.stats_refresh_started = true;
             cx.spawn(async move |this, cx| {
+                let mut tick = 0_u32;
                 loop {
+                    // Refresh the followed list every 30 seconds; channel
+                    // stats stay on the previous 60-second cadence.
                     cx.background_executor()
-                        .timer(Duration::from_secs(60))
+                        .timer(Duration::from_secs(30))
                         .await;
-                    if this.update(cx, |this, cx| this.refresh_stats(cx)).is_err() {
+                    tick = tick.wrapping_add(1);
+                    let refresh_channel_stats = tick % 2 == 0;
+                    if this
+                        .update(cx, |this, cx| {
+                            if matches!(this.account_state, AccountState::SignedIn { .. }) {
+                                this.refresh_following(cx);
+                            }
+                            if refresh_channel_stats {
+                                this.refresh_channel_stats(cx);
+                            }
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -7319,6 +7530,7 @@ impl Render for KickShell {
                 self.danmaku_enabled,
                 self.danmaku_font_size,
                 self.danmaku_opacity,
+                self.danmaku_dedup,
                 self.default_quality,
                 self.upscale_enabled,
                 self.player_host
@@ -7549,7 +7761,16 @@ impl Render for KickShell {
                     ),
             );
         }
+        if !self.notifier_install_checked {
+            self.notifier_install_checked = true;
+            if !self.notify_channels.is_empty() && !background_notifier_installed() {
+                self.install_background_notifier(cx);
+            }
+        }
         let root = shell
+            .on_mouse_move(cx.listener(|_this, _event, _window, _cx| {
+                HOVER_ARMED.store(true, Ordering::Release);
+            }))
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                 if this.suppress_menu_close {
                     this.suppress_menu_close = false;
@@ -7762,6 +7983,30 @@ fn collapsed_rail_avatar(
         })
         .cursor_pointer()
         .hover(|style| style.opacity(0.85))
+        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+            if *hovered && HOVER_ARMED.load(Ordering::Acquire) {
+                let position = window.mouse_position();
+                this.sidebar_hover_position = Some(position);
+                let already = this
+                    .sidebar_hover
+                    .as_ref()
+                    .is_some_and(|current| current.channel_slug == summary.channel_slug);
+                if !already {
+                    this.sidebar_hover = Some(summary.clone());
+                    show_sidebar_hover_card(this, &summary);
+                    cx.notify();
+                }
+            } else if this
+                .sidebar_hover
+                .as_ref()
+                .is_some_and(|current| current.channel_slug == summary.channel_slug)
+            {
+                this.sidebar_hover = None;
+                this.sidebar_hover_position = None;
+                kick_player_macos::hide_hover_card();
+                cx.notify();
+            }
+        }))
         .on_click(cx.listener(move |this, _event, _window, cx| {
             this.select_summary(summary_for_click.clone(), cx);
             cx.notify();
@@ -8217,6 +8462,28 @@ fn navigation_rail(
         .child(sidebar_account_area(account_state, cx))
 }
 
+
+/// Shows the floating detail card for a sidebar row.
+fn show_sidebar_hover_card(this: &mut KickShell, stream: &StreamSummary) {
+    let category = stream
+        .category
+        .clone()
+        .unwrap_or_else(|| tr("カテゴリなし").to_owned());
+    let viewers = stream
+        .viewer_count
+        .map(|viewers| t!("{viewers}人", "{viewers}"))
+        .unwrap_or_else(|| "—".to_owned());
+    if let Some(position) = this.sidebar_hover_position {
+        kick_player_macos::show_hover_card(
+            f64::from(position.x.as_f32()),
+            f64::from(position.y.as_f32()),
+            &stream.channel_name,
+            &stream.title,
+            &format!("{category} · {viewers}"),
+        );
+    }
+}
+
 fn sidebar_stream_row(
     stream: StreamSummary,
     selected: bool,
@@ -8305,6 +8572,54 @@ fn sidebar_stream_row(
     } else {
         row.hover(|style| style.bg(rgb(RAISED)))
     };
+    let hover_stream = stream.clone();
+    row = row.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+        let changed = if *hovered && HOVER_ARMED.load(Ordering::Acquire) {
+            let position = window.mouse_position();
+            this.sidebar_hover_position = Some(position);
+            let already = this
+                .sidebar_hover
+                .as_ref()
+                .is_some_and(|current| current.channel_slug == hover_stream.channel_slug);
+            if already {
+                false
+            } else {
+                this.sidebar_hover = Some(hover_stream.clone());
+                show_sidebar_hover_card(this, &hover_stream);
+                true
+            }
+        } else if this
+            .sidebar_hover
+            .as_ref()
+            .is_some_and(|current| current.channel_slug == hover_stream.channel_slug)
+        {
+            this.sidebar_hover = None;
+            this.sidebar_hover_position = None;
+            kick_player_macos::hide_hover_card();
+            true
+        } else {
+            false
+        };
+        if changed {
+            cx.notify();
+        }
+    }));
+    let move_stream = stream.clone();
+    row = row.on_mouse_move(cx.listener(move |this, _event, _window, cx| {
+        if !HOVER_ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let already = this
+            .sidebar_hover
+            .as_ref()
+            .is_some_and(|current| current.channel_slug == move_stream.channel_slug);
+        if already {
+            return;
+        }
+        this.sidebar_hover = Some(move_stream.clone());
+        show_sidebar_hover_card(this, &move_stream);
+        cx.notify();
+    }));
     row.focus_visible(|style| style.bg(rgb(RAISED)))
 }
 
@@ -9866,6 +10181,7 @@ fn settings_page(
     danmaku_enabled: bool,
     danmaku_font_size: f32,
     danmaku_opacity: f32,
+    danmaku_dedup: bool,
     default_quality: PlayerQualityCap,
     upscale_enabled: bool,
     upscaling_active: bool,
@@ -10175,7 +10491,39 @@ fn settings_page(
                             ));
                         }
                         opacities
-                    }),
+                    })
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(TEXT))
+                            .child(tr("同じコメントを繰り返さない")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(settings_toggle(
+                                "danmaku-dedup-off",
+                                tr("オフ"),
+                                !danmaku_dedup,
+                                cx,
+                                |this, cx| this.set_danmaku_dedup(false, cx),
+                            ))
+                            .child(settings_toggle(
+                                "danmaku-dedup-on",
+                                tr("オン"),
+                                danmaku_dedup,
+                                cx,
+                                |this, cx| this.set_danmaku_dedup(true, cx),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(MUTED))
+                            .child(tr("20秒以内に同じ文言が流れた場合は表示しません。")),
+                    ),
                 ))
                 .when(settings_tab == SettingsTab::Video, |page| page.child(
                     settings_section(
@@ -10388,6 +10736,17 @@ fn settings_page(
                                 cx,
                                 |this, cx| this.uninstall_background_notifier(cx),
                             )),
+                    );
+                    section = section.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(if notification_permission == 2 { ACCENT } else { MUTED }))
+                            .child(match notification_permission {
+                                0 => tr("通知の許可: 未設定（「通知を許可」を押してください）").to_owned(),
+                                1 => tr("通知の許可: 拒否されています。システム設定 → 通知 → Minamo で許可してください").to_owned(),
+                                2 => tr("通知の許可: 許可されています").to_owned(),
+                                _ => tr("通知の許可: 暫定").to_owned(),
+                            }),
                     );
                     if let Some(notice) = notification_notice {
                         section = section.child(
@@ -15252,6 +15611,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-w", QuitApp, None),
         ]);
         cx.set_menus(app_menus());
         cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
@@ -15329,6 +15689,7 @@ fn install_activation_observer() {
         let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
         let name = objc2_foundation::NSString::from_str("NSApplicationDidBecomeActiveNotification");
         let block = block2::RcBlock::new(move |_notification: *mut AnyObject| {
+            HOVER_ARMED.store(false, Ordering::Release);
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![app, unhide: std::ptr::null::<AnyObject>()];
             let windows: *mut AnyObject = msg_send![app, windows];
@@ -15604,6 +15965,31 @@ fn show_about_panel() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_danmaku_text_is_skipped_within_the_window() {
+        let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
+        let now = Instant::now();
+        remember_danmaku(&mut recent, "草".to_owned(), now);
+        assert!(danmaku_is_repeat(&mut recent, "草", now + Duration::from_secs(5)));
+        assert!(!danmaku_is_repeat(
+            &mut recent,
+            "草",
+            now + DANMAKU_DEDUP_WINDOW + Duration::from_secs(1)
+        ));
+        // The expired entry is dropped once the window passes.
+        assert!(recent.is_empty());
+    }
+
+    #[test]
+    fn danmaku_history_stays_bounded() {
+        let mut recent: VecDeque<(String, Instant)> = VecDeque::new();
+        let now = Instant::now();
+        for index in 0..DANMAKU_DEDUP_HISTORY * 2 {
+            remember_danmaku(&mut recent, format!("c{index}"), now);
+        }
+        assert_eq!(recent.len(), DANMAKU_DEDUP_HISTORY);
+    }
 
     #[test]
     fn delayed_chat_releases_messages_only_after_their_due_time() {

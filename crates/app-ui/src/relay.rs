@@ -34,6 +34,18 @@ impl LocalRelay {
         let stop_for_thread = stop.clone();
         let master = master_url.to_owned();
         let cache: PlaylistCache = Arc::new(Mutex::new(HashMap::new()));
+        let client = Arc::new(
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .ok()?,
+        );
+        // Warm DNS/TLS so the first AVPlayer request does not pay for it.
+        let warm = master.clone();
+        let warm_client = client.clone();
+        thread::spawn(move || {
+            let _ = warm_client.get(&warm).send();
+        });
         let handle = thread::spawn(move || {
             for incoming in listener.incoming() {
                 if stop_for_thread.load(Ordering::Relaxed) {
@@ -42,8 +54,9 @@ impl LocalRelay {
                 let Ok(stream) = incoming else { continue };
                 let master = master.clone();
                 let cache = cache.clone();
+                let client = client.clone();
                 thread::spawn(move || {
-                    let _ = handle_connection(stream, &master, &cache);
+                    let _ = handle_connection(stream, &master, &cache, &client);
                 });
             }
         });
@@ -79,6 +92,7 @@ fn handle_connection(
     stream: TcpStream,
     master_url: &str,
     cache: &PlaylistCache,
+    client: &reqwest::blocking::Client,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let clone = stream.try_clone()?;
@@ -116,13 +130,6 @@ fn handle_connection(
         return write_response(&stream, 403, "text/plain", b"forbidden host", None);
     }
 
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return write_response(&stream, 502, "text/plain", b"client", None),
-    };
     let mut request = client.get(&url);
     if let Some(range) = range.as_deref() {
         request = request.header(reqwest::header::RANGE, range);

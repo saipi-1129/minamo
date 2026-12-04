@@ -33,11 +33,20 @@ unsafe extern "C" {
     fn kick_player_set_vod_mode(handle: *mut c_void, enabled: i32) -> i32;
     fn kick_player_set_language(handle: *mut c_void, language: i32) -> i32;
     fn kick_player_set_upscaling(handle: *mut c_void, enabled: i32) -> i32;
+    fn kick_player_set_dvr_url(handle: *mut c_void, url: *const c_char) -> i32;
     fn kick_player_upscaling_active(handle: *mut c_void) -> i32;
     fn kick_upscaling_toggle_take() -> i32;
     fn kick_power_is_ac() -> i32;
     fn kick_apply_appearance_icon();
     fn kick_video_only_fullscreen_take() -> i32;
+    fn kick_hover_card_show(
+        x: f64,
+        y: f64,
+        title: *const c_char,
+        body: *const c_char,
+        detail: *const c_char,
+    );
+    fn kick_hover_card_hide();
     fn kick_notifications_request_authorization() -> i32;
     fn kick_notifications_status() -> i32;
     fn kick_notifications_post(
@@ -255,6 +264,21 @@ pub fn take_upscaling_toggle() -> Option<bool> {
     }
 }
 
+/// Shows the sidebar detail card in a floating panel above the video view.
+pub fn show_hover_card(x: f64, y: f64, title: &str, body: &str, detail: &str) {
+    let title = CString::new(title).unwrap_or_default();
+    let body = CString::new(body).unwrap_or_default();
+    let detail = CString::new(detail).unwrap_or_default();
+    unsafe {
+        kick_hover_card_show(x, y, title.as_ptr(), body.as_ptr(), detail.as_ptr());
+    }
+}
+
+/// Hides the sidebar detail card.
+pub fn hide_hover_card() {
+    unsafe { kick_hover_card_hide() }
+}
+
 /// Whether the Mac is currently running from the power adapter.
 pub fn is_on_ac_power() -> bool {
     unsafe { kick_power_is_ac() == 1 }
@@ -417,6 +441,16 @@ impl Player {
     /// Whether MetalFX upscaling is rendering right now.
     pub fn upscaling_active(&self) -> bool {
         unsafe { kick_player_upscaling_active(self.handle.as_ptr()) == 1 }
+    }
+
+    /// Attaches a DVR playlist to the running live session.
+    pub fn set_dvr_url(&self, url: &str) -> Result<(), PlayerError> {
+        let url = CString::new(url).map_err(|_| PlayerError::InvalidArgument)?;
+        match unsafe { kick_player_set_dvr_url(self.handle.as_ptr(), url.as_ptr()) } {
+            0 => Ok(()),
+            -2 => Err(PlayerError::WrongThread),
+            _ => Err(PlayerError::InvalidArgument),
+        }
     }
 
     /// Enables MetalFX spatial upscaling while the Mac is on AC power.

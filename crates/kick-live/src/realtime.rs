@@ -2,7 +2,7 @@
 //!
 //! Publication bodies and connection URLs are never formatted or logged.
 
-use crate::{KickApiError, KickClient, classify_transport, limited_body};
+use crate::{KickApiError, KickClient, RealtimeConfiguration, classify_transport, limited_body};
 use futures_util::{SinkExt, StreamExt};
 use kick_core::{
     ChatBadge, ChatMessage, ChatReward, MAX_CHAT_AUTHOR_BYTES, MAX_CHAT_ID_BYTES,
@@ -29,6 +29,102 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use zeroize::{Zeroize, Zeroizing};
+
+/// A healthy chat socket kept after a channel switch so the next channel can
+/// reuse the Centrifugo connection instead of paying the handshake again.
+struct WarmSocket {
+    socket: Socket,
+    client_id: String,
+    channels: Vec<String>,
+    stored_at: Instant,
+}
+
+static WARM_SOCKET: OnceLock<Mutex<Option<WarmSocket>>> = OnceLock::new();
+
+fn warm_socket_slot() -> &'static Mutex<Option<WarmSocket>> {
+    WARM_SOCKET.get_or_init(|| Mutex::new(None))
+}
+
+fn take_warm_socket(client_id: &str) -> Option<WarmSocket> {
+    let mut guard = warm_socket_slot().lock().ok()?;
+    match guard.take() {
+        Some(warm)
+            if warm.client_id == client_id
+                && warm.stored_at.elapsed() < Duration::from_secs(90) =>
+        {
+            Some(warm)
+        }
+        _ => None,
+    }
+}
+
+fn store_warm_socket(socket: Socket, client_id: &str, channels: Vec<String>) {
+    if let Ok(mut guard) = warm_socket_slot().lock() {
+        *guard = Some(WarmSocket {
+            socket,
+            client_id: client_id.to_owned(),
+            channels,
+            stored_at: Instant::now(),
+        });
+    }
+}
+
+/// Re-subscribes a kept socket to the new room and returns it ready for the
+/// publication loop. Any failure makes the caller open a fresh connection.
+async fn resubscribe_warm_socket(
+    mut warm: WarmSocket,
+    chatroom_id: u64,
+    chat_channel: &str,
+    raid_channel: &str,
+    reward_channel: &str,
+    move_channel: Option<&str>,
+    events: &mpsc::Sender<ChatEvent>,
+    cancel: &mut watch::Receiver<bool>,
+    deduper: &mut MessageDeduper,
+) -> Result<Socket, RunFailure> {
+    for (index, channel) in warm.channels.iter().enumerate() {
+        let id = 100_u64 + index as u64;
+        warm.socket
+            .send(Message::Text(
+                json!({"id": id, "unsubscribe": {"channel": channel}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .map_err(|_| RunFailure::Transport)?;
+    }
+    let mut subscriptions = vec![
+        (2_u64, chat_channel),
+        (3_u64, raid_channel),
+        (4_u64, reward_channel),
+    ];
+    if let Some(move_channel) = move_channel {
+        subscriptions.push((5_u64, move_channel));
+    }
+    for (id, channel) in subscriptions {
+        warm.socket
+            .send(Message::Text(
+                json!({"id": id, "subscribe": {"channel": channel}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .map_err(|_| RunFailure::Transport)?;
+    }
+    wait_for_subscribe_acks(
+        &mut warm.socket,
+        chatroom_id,
+        chat_channel,
+        raid_channel,
+        reward_channel,
+        move_channel,
+        events,
+        cancel,
+        deduper,
+    )
+    .await?;
+    Ok(warm.socket)
+}
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -269,7 +365,28 @@ impl KickClient {
     }
 
     async fn anonymous_realtime_socket(&self, client_id: &str) -> Result<Socket, KickApiError> {
-        let config = self.anonymous_realtime_config(client_id).await?;
+        // The connection settings change rarely; reuse them across channel
+        // switches to save one mobile API round trip per chat start.
+        static CONFIG_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<Option<(std::time::Instant, RealtimeConfiguration)>>,
+        > = std::sync::OnceLock::new();
+        let cache = CONFIG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let cached = cache.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(300))
+                .map(|(_, config)| config.clone())
+        });
+        let config = match cached {
+            Some(config) => config,
+            None => {
+                let config = self.anonymous_realtime_config(client_id).await?;
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((std::time::Instant::now(), config.clone()));
+                }
+                config
+            }
+        };
         let connection = config
             .connections
             .into_iter()
@@ -1116,28 +1233,64 @@ async fn run_chat_task(
     let move_channel = channel_id.map(|id| format!("channel.{id}"));
     let mut deduper = MessageDeduper::default();
     let mut attempt = 0_u32;
+    // A socket kept from the previous channel skips the token request and the
+    // websocket handshake; only the unsubscribe/subscribe round trip remains.
+    let mut warm = take_warm_socket(&client_id);
+    let mut stored_channels = vec![
+        chat_channel.clone(),
+        raid_channel.clone(),
+        reward_channel.clone(),
+    ];
+    if let Some(move_channel) = &move_channel {
+        stored_channels.push(move_channel.clone());
+    }
 
     loop {
         if is_cancelled(&cancel) || events.is_closed() {
             break;
         }
         status.send_replace(ChatStatus::Connecting { attempt });
-        let result = open_subscribed_socket(
-            &client,
-            &client_id,
-            chatroom_id,
-            &chat_channel,
-            &raid_channel,
-            &reward_channel,
-            move_channel.as_deref(),
-            &events,
-            &mut cancel,
-            &mut deduper,
-        )
-        .await;
-
-        match result {
-            Ok(mut socket) => {
+        let mut socket = match warm.take() {
+            Some(warm_socket) => match resubscribe_warm_socket(
+                warm_socket,
+                chatroom_id,
+                &chat_channel,
+                &raid_channel,
+                &reward_channel,
+                move_channel.as_deref(),
+                &events,
+                &mut cancel,
+                &mut deduper,
+            )
+            .await
+            {
+                Ok(socket) => Some(socket),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if socket.is_none() {
+            socket = match open_subscribed_socket(
+                &client,
+                &client_id,
+                chatroom_id,
+                &chat_channel,
+                &raid_channel,
+                &reward_channel,
+                move_channel.as_deref(),
+                &events,
+                &mut cancel,
+                &mut deduper,
+            )
+            .await
+            {
+                Ok(socket) => Some(socket),
+                Err(RunFailure::Cancelled | RunFailure::ReceiverClosed) => break,
+                Err(_) => None,
+            };
+        }
+        match socket {
+            Some(mut socket) => {
                 attempt = 0;
                 status.send_replace(ChatStatus::Connected);
                 match run_publication_loop(
@@ -1153,12 +1306,14 @@ async fn run_chat_task(
                 )
                 .await
                 {
-                    Err(RunFailure::Cancelled | RunFailure::ReceiverClosed) => break,
+                    Err(RunFailure::Cancelled | RunFailure::ReceiverClosed) => {
+                        store_warm_socket(socket, &client_id, stored_channels.clone());
+                        break;
+                    }
                     _ => {}
                 }
             }
-            Err(RunFailure::Cancelled | RunFailure::ReceiverClosed) => break,
-            Err(_) => {}
+            None => {}
         }
 
         if is_cancelled(&cancel) || events.is_closed() {

@@ -215,6 +215,21 @@ public func kickPlayerQualityState(_ rawHandle: UnsafeMutableRawPointer?) -> Int
 }
 
 /// Selects the native overlay language (0 Japanese, 1 English).
+@_cdecl("kick_player_set_dvr_url")
+public func kickPlayerSetDvrURL(
+    _ rawHandle: UnsafeMutableRawPointer?,
+    _ urlCString: UnsafePointer<CChar>?
+) -> Int32 {
+    guard let rawHandle, let urlCString else { return -1 }
+    guard Thread.isMainThread else { return -2 }
+
+    return onMainActor {
+        Unmanaged<PlayerHandle>.fromOpaque(rawHandle)
+            .takeUnretainedValue().session.setDvrURL(String(cString: urlCString))
+        return 0
+    } ?? -2
+}
+
 @_cdecl("kick_player_upscaling_active")
 public func kickPlayerUpscalingActive(_ rawHandle: UnsafeMutableRawPointer?) -> Int32 {
     guard let rawHandle else { return 0 }
