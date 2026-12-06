@@ -28,7 +28,10 @@ private final class HoverCardPanel: NSPanel {
         // becomes active again, which re-showed the last hovered card on
         // focus. Hide it explicitly on resign instead.
         hidesOnDeactivate = false
-        collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+        isReleasedWhenClosed = false
+        isRestorable = false
+        restorationClass = nil
 
         let container = NSView()
         container.wantsLayer = true
@@ -85,7 +88,8 @@ private final class HoverCardPanel: NSPanel {
     }
 
     @objc private func appDidResignActive() {
-        orderOut(nil)
+        HoverCard.panel?.destroy()
+        HoverCard.panel = nil
     }
 
     var isVisibleNow: Bool {
@@ -126,6 +130,13 @@ private final class HoverCardPanel: NSPanel {
 
     func hide() {
         orderOut(nil)
+    }
+
+    /// Tears the panel down completely. A window that no longer exists cannot
+    /// be restored by AppKit when the app becomes active again.
+    func destroy() {
+        orderOut(nil)
+        close()
     }
 }
 
@@ -169,6 +180,7 @@ public func kickHoverCardShow(
 public func kickHoverCardHide() {
     guard Thread.isMainThread else { return }
     MainActor.assumeIsolated {
-        HoverCard.panel?.hide()
+        HoverCard.panel?.destroy()
+        HoverCard.panel = nil
     }
 }

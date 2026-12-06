@@ -952,6 +952,7 @@ struct KickShell {
     followed_limit: usize,
     sidebar_hover: Option<StreamSummary>,
     sidebar_hover_position: Option<gpui::Point<gpui::Pixels>>,
+    last_pointer: Option<gpui::Point<gpui::Pixels>>,
     notifier_install_checked: bool,
     raid_display_seconds: u64,
     upscale_enabled: bool,
@@ -1667,6 +1668,43 @@ fn load_followed_limit() -> usize {
 /// macOS re-delivers hover to whatever row is under a stationary pointer when
 /// the window is focused, which otherwise pops the detail card on activation.
 static HOVER_ARMED: AtomicBool = AtomicBool::new(false);
+/// Milliseconds since process start of the last genuine pointer movement.
+static LAST_POINTER_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn mark_pointer_moved() {
+    let start = *PROCESS_START.get_or_init(Instant::now);
+    LAST_POINTER_MOVE_MS.store(start.elapsed().as_millis() as u64, Ordering::Release);
+}
+
+/// Ignore synthetic pointer events for a short time after the app becomes
+/// active; macOS delivers them before the window has settled.
+static SUPPRESS_POINTER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn suppress_pointer_events_for(window: Duration) {
+    let start = *PROCESS_START.get_or_init(Instant::now);
+    SUPPRESS_POINTER_UNTIL_MS.store(
+        (start.elapsed().as_millis() as u64) + window.as_millis() as u64,
+        Ordering::Release,
+    );
+}
+
+fn pointer_events_suppressed() -> bool {
+    let Some(start) = PROCESS_START.get() else {
+        return true;
+    };
+    start.elapsed().as_millis() as u64 <= SUPPRESS_POINTER_UNTIL_MS.load(Ordering::Acquire)
+}
+
+/// True when the pointer moved within the last `window`, i.e. the hover was
+/// caused by the user moving onto the row rather than by a focus change.
+fn pointer_recently_moved() -> bool {
+    let Some(start) = PROCESS_START.get() else {
+        return false;
+    };
+    let moved_at = LAST_POINTER_MOVE_MS.load(Ordering::Acquire);
+    moved_at > 0 && start.elapsed().as_millis() as u64 - moved_at < 400
+}
 
 fn relieve_malloc_pressure() {
     #[cfg(target_os = "macos")]
@@ -2553,6 +2591,7 @@ impl KickShell {
             followed_limit: load_followed_limit(),
             sidebar_hover: None,
             sidebar_hover_position: None,
+            last_pointer: None,
             notifier_install_checked: false,
             raid_display_seconds: load_raid_display_seconds(),
             upscale_enabled: load_upscale(),
@@ -7761,6 +7800,12 @@ impl Render for KickShell {
                     ),
             );
         }
+        if !HOVER_ARMED.load(Ordering::Acquire) {
+            // While the card is disarmed (for example right after the window
+            // regains focus), keep the reference point in sync with the real
+            // pointer so only a genuine move re-arms it.
+            self.last_pointer = Some(window.mouse_position());
+        }
         if !self.notifier_install_checked {
             self.notifier_install_checked = true;
             if !self.notify_channels.is_empty() && !background_notifier_installed() {
@@ -7768,8 +7813,30 @@ impl Render for KickShell {
             }
         }
         let root = shell
-            .on_mouse_move(cx.listener(|_this, _event, _window, _cx| {
-                HOVER_ARMED.store(true, Ordering::Release);
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
+                if pointer_events_suppressed() {
+                    // Focus delivered a synthetic move; remember where the
+                    // pointer is without arming the card.
+                    this.last_pointer = Some(event.position);
+                    return;
+                }
+                // macOS also sends a synthetic move when the window is focused.
+                // Only a change in position counts as a real move, so a focus
+                // event does not open the detail card again.
+                let moved = this.last_pointer.is_some_and(|previous| {
+                    (event.position.x - previous.x).abs() > px(3.0)
+                        || (event.position.y - previous.y).abs() > px(3.0)
+                });
+                this.last_pointer = Some(event.position);
+                if moved {
+                    HOVER_ARMED.store(true, Ordering::Release);
+                    mark_pointer_moved();
+                } else if this.sidebar_hover.is_some() && !HOVER_ARMED.load(Ordering::Acquire) {
+                    this.sidebar_hover = None;
+                    this.sidebar_hover_position = None;
+                    kick_player_macos::hide_hover_card();
+                    cx.notify();
+                }
             }))
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                 if this.suppress_menu_close {
@@ -7984,7 +8051,10 @@ fn collapsed_rail_avatar(
         .cursor_pointer()
         .hover(|style| style.opacity(0.85))
         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-            if *hovered && HOVER_ARMED.load(Ordering::Acquire) {
+            if *hovered
+                && HOVER_ARMED.load(Ordering::Acquire)
+                && pointer_recently_moved()
+            {
                 let position = window.mouse_position();
                 this.sidebar_hover_position = Some(position);
                 let already = this
@@ -8574,7 +8644,10 @@ fn sidebar_stream_row(
     };
     let hover_stream = stream.clone();
     row = row.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-        let changed = if *hovered && HOVER_ARMED.load(Ordering::Acquire) {
+        let changed = if *hovered
+            && HOVER_ARMED.load(Ordering::Acquire)
+            && pointer_recently_moved()
+        {
             let position = window.mouse_position();
             this.sidebar_hover_position = Some(position);
             let already = this
@@ -8606,7 +8679,7 @@ fn sidebar_stream_row(
     }));
     let move_stream = stream.clone();
     row = row.on_mouse_move(cx.listener(move |this, _event, _window, cx| {
-        if !HOVER_ARMED.load(Ordering::Acquire) {
+        if !HOVER_ARMED.load(Ordering::Acquire) || !pointer_recently_moved() {
             return;
         }
         let already = this
@@ -15690,6 +15763,10 @@ fn install_activation_observer() {
         let name = objc2_foundation::NSString::from_str("NSApplicationDidBecomeActiveNotification");
         let block = block2::RcBlock::new(move |_notification: *mut AnyObject| {
             HOVER_ARMED.store(false, Ordering::Release);
+            suppress_pointer_events_for(Duration::from_millis(600));
+            // Drop any card left from the previous focus so it cannot be
+            // restored or re-shown when the window comes back.
+            kick_player_macos::hide_hover_card();
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let _: () = msg_send![app, unhide: std::ptr::null::<AnyObject>()];
             let windows: *mut AnyObject = msg_send![app, windows];
